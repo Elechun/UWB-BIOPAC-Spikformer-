@@ -1,0 +1,32 @@
+# UWB-SNN (Spikformer) — Python 의존성 (핀 고정)
+# 개발 환경 기준: Python 3.9.12, Windows 11, CUDA 11.8 (2026-06-02 실측)
+# 서버 이전 시: docs/MIGRATION.md 의 체크리스트를 따를 것.
+#
+# 설치 순서:
+#   1) (먼저) PyTorch — 서버 CUDA 에 맞춰 별도 설치 (아래 [PyTorch] 참조)
+#   2) pip install -r requirements.txt   # 아래 [Core] 설치
+#   3) (선택) cupy — GPU LIF 가속용, 서버 CUDA 에 맞춰 설치 (아래 [cupy] 참조)
+
+# ── [Core] CUDA 무관, 그대로 설치 가능 ──────────────────────────────────────
+numpy==1.26.4
+scipy==1.13.1
+h5py==3.13.0
+PyYAML==6.0.2
+timm==1.0.24
+spikingjelly==0.0.0.0.14
+
+# ── [PyTorch] 서버 CUDA 에 맞춰 설치 (아래는 개발 환경=CUDA 11.8 기준) ──────
+# CUDA 11.8 (개발 환경과 동일):
+#   pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu118
+# CUDA 12.1:
+#   pip install torch==2.3.0 torchvision==0.18.0 --index-url https://download.pytorch.org/whl/cu121
+# (서버 CUDA 가 11.8 이면 아래 두 줄 주석 해제해 -r 로 한 번에 설치 가능)
+# --extra-index-url https://download.pytorch.org/whl/cu118
+# torch==2.3.0+cu118
+# torchvision==0.18.0+cu118
+
+# ── [cupy] 선택 — MultiStepLIFNode(backend='cupy') GPU 가속용 ────────────────
+#   backend='torch' 면 cupy 불필요(느리지만 동작). 학습 속도 위해 권장.
+#   서버 CUDA 에 맞춰:  CUDA 11.x → pip install cupy-cuda11x
+#                      CUDA 12.x → pip install cupy-cuda12x
+#   (개발 환경 실측: cupy 13.6.0 / CUDA 11.8)

@@ -1,0 +1,9 @@
+# 줄바꿈 LF 통일 (Windows→Linux 서버 이전 대비)
+* text=auto eol=lf
+
+# 바이너리 (변환 금지)
+*.pdf  binary
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.mat  binary

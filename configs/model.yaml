@@ -1,0 +1,63 @@
+# =============================================================================
+# UWB-SNN Model Config (Phase 2)
+# 진실의 원천: docs/ARCHITECTURE_v1.md §3 / §3-1, docs/reference_port_notes.md.
+# data.yaml(t_dims/window) 와 정합 assert (src/models/config.py::assert_consistent).
+# 모든 하이퍼파라미터 config 주입. 하드코딩 금지.
+# =============================================================================
+
+backend: "torch"        # {torch, cupy}. 1배치 CPU 디버그=torch, GPU 학습=cupy.
+tau: 2.0                # LIF 막전위 감쇠 상수 (reference 2.0).
+num_classes: 14         # 위치 GT (ARCHITECTURE §1).
+
+# ── 공유 Spikformer backbone (reference cifar10 포팅) ────────────────────────
+backbone:
+  img_size_h: 51        # = data.window.target_radar_frames (H_t). 정합 assert.
+  img_size_w: 361       # range bin (= data.window.n_bins).
+  in_channels: 1        # 레이더 1ch.
+  patch_size: 4         # maxpool 다운샘플 보조 (effective stride).
+  embed_dims: 256       # 기본 256 (DVS 변형과 동일, 경량).
+  num_heads: 8          # embed_dims % num_heads == 0.
+  depths: 2             # Spikformer block 수 (cifar10dvs=2, 경량).
+  mlp_ratio: 4.0
+  snn_T: 4              # = data.t_dims.snn_T. SNN LIF 시뮬 스텝.
+  maxpool_count: 2      # 2 → N≈13×91=1183 (reference). 3 → N 작게(메모리 옵션).
+  drop_path_rate: 0.0
+
+# ── 윈도우 com/tv feature 결합 (ARCHITECTURE §3-1) ──────────────────────────
+combine:
+  method: "concat"      # {concat (기본, Linear(2C→C)), mean (ablation)}
+
+# ── Temporal Transformer (ANN causal, L 윈도우) ─────────────────────────────
+temporal:
+  n_layers: 2           # L 작음(2~5) → 얕게(과적합 방지).
+  n_heads: 4            # embed_dims % n_heads == 0.
+  mlp_ratio: 2.0
+  dropout: 0.0
+  max_L: 5              # >= data.t_dims.temporal_L ({2,3,4,5} 스윕 커버).
+
+# ── Context-Aware Gate (★ 메인 novelty #3) ──────────────────────────────────
+gate:
+  use_loc: true         # false → SNR-only baseline (loc emb 제거).
+  detach_loc: true      # 위치 그래디언트 오염 방지. false → non-detach ablation.
+  combine_method: "gate"   # {gate (α blend), phase_align (부호·지연 정렬 후 blend)}
+  loc_emb_dim: 16
+  hidden: 32
+  imputation_snr: 12.2  # = data.gate_meta.imputation_snr_threshold. max(snr)<thr → imputation.
+  soft_alpha_tau: 2.0   # = data.gate_meta.soft_alpha_tau. sigmoid(logit/τ).
+  max_shift: 5          # phase_align 정수 지연 탐색 범위 ±5 프레임.
+
+# ── Head3 (호흡 spike) ──────────────────────────────────────────────────────
+head3:
+  hidden: 16            # Conv1d 채널 (경량).
+  # §6 ablation: {gate_blended (제안,(e)), com_only ((a)), tv_only ((b)), mean ((c))}
+  resp_source: "gate_blended"
+
+# ── Loss (멀티태스크) — ARCHITECTURE §3 L = α·CE(loc)+β·CE(act)+γ·L_resp ──────
+loss:
+  alpha_loc: 1.0        # 위치 CE 가중.
+  beta_act: 0.0         # 활동 CE 가중. v1 β=0 휴면 (R4).
+  gamma_resp: 1.0       # 호흡 손실 가중.
+  lambda_bpm: 0.1       # L_resp 내 BPM 회귀 MSE 가중.
+  resp_method: "corr"   # {corr (v1 기본, 위상불변), van_rossum, soft_dtw (훅/스텁)}.
+  use_weighted_ce: false  # EDA R9: 균형이라 기본 off. data.class_weights() 활용 옵션.
+  van_rossum_tau: 5.0   # van_rossum 커널 시상수 (프레임 단위). resp_method=van_rossum 시.

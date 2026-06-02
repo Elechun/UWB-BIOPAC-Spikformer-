@@ -1,0 +1,101 @@
+# =============================================================================
+# UWB-SNN Data Pipeline Config  (Phase 1)
+# 진실의 원천: docs/ARCHITECTURE_v1.md §4 (데이터 파이프라인 필수 규칙)
+#             reports/eda/eda_full.md §6 (열린 항목 권고)
+# 코드는 전부 이 config 주입식. 하드코딩 금지.
+# =============================================================================
+
+paths:
+  data_dir: "D:/UWB_BIOPAC_DATA_0601"             # SyncData_subXX_X_XXX.mat
+  mapping_csv: "D:/UWB_BIOPAC_DATA_0601/subject_mapping.csv"
+  glob_pattern: "SyncData_sub*.mat"
+
+# ── 제외 피험자 (ARCHITECTURE §2-1) ─────────────────────────────────────────
+exclude_subjects: ["sub29"]   # sub29 손상: 처리 필드 전부 결측 → v1 사용 불가
+
+# ── 샘플레이트 / 윈도잉 (ARCHITECTURE §1, EDA 확정) ──────────────────────────
+fs:
+  uwb: 17.0          # com_final / time_final 타임베이스
+  biopac: 250.0      # bpf_bio_final / bio_time_final 타임베이스
+
+window:
+  half_sec: 1.5      # 윈도우 = snr_window_centers[w] ± 1.5s = 3s
+  # H_t = round(2*half_sec*fs_uwb) = round(3*17) = 51 (target radar frames)
+  target_radar_frames: 51   # H_t (radar time 프레임). 가변 시 pad+mask.
+  n_bins: 361        # range_bin 차원 (com_final/tv_final 작은 축)
+
+# ── T 3종 분리 (reference_port_notes §3-4) — 절대 혼용 금지 ─────────────────
+#   snn_T          : SNN(LIF) 시뮬레이션 스텝 (입력 repeat 횟수). 모델에서 사용.
+#   radar_frames   : 윈도우 내 UWB time 프레임 (= window.target_radar_frames).
+#   temporal_L     : Temporal Transformer 입력 윈도우 수 (causal).
+t_dims:
+  snn_T: 4                  # 기본 4 (cifar10 동일)
+  radar_frames: 51          # = window.target_radar_frames
+  temporal_L: 3             # {2,3,4,5} 스윕, 기본 3
+
+# ── Spike 인코딩 (EDA §6-2 권고) ─────────────────────────────────────────────
+encoding:
+  input:
+    method: "delta"         # {rate, delta, threshold} — ablation. 기본 delta.
+    delta_threshold: 0.0    # |diff| > thr 시 spike (0 이면 부호만)
+    # threshold 인코딩(ablation 경로). 입력은 z-score 정규화 가정.
+    threshold_value: null   # 절대 임계(z 단위). null 이면 threshold_sigma 사용.
+    threshold_sigma: 1.0    # null 일 때 임계 = mean + sigma*std (z 단위). FIX 3:
+                            #   기존 median(≈0 절반-스플릿) 대신 "평균+σ 이상 강신호만" spike.
+  resp:                     # 호흡 GT 인코딩 (delta 비권장)
+    method: "threshold"     # {rate, threshold} — 기본 threshold
+    threshold_value: null   # null → 0 교차(평균) 기준
+
+# ── 정규화 (ARCHITECTURE §4: train fold 통계로만 fit) ────────────────────────
+normalization:
+  method: "per_bin_zscore"  # {none, per_bin_zscore, global_zscore}
+                            # per_bin_zscore: 361 bin 각각 mean/std (train fold fit)
+  eps: 1.0e-6
+
+# ── Subject-wise Split (ARCHITECTURE §4, EDA §6-1 권고) ─────────────────────
+split:
+  scheme: "grouped_kfold"   # {grouped_kfold, loso}
+  n_folds: 9                # 45명/9 = 5명/fold (EDA 권고)
+  seed: 42                  # 재현성. fold 인덱스 결정적.
+  val_within_train: true    # train fold 중 1 fold를 val로 분리 (test 누수 없이)
+
+# ── Temporal 시퀀스 (ARCHITECTURE §4) ───────────────────────────────────────
+sequence:
+  causal: true              # [t-L+1 .. t], 같은 피험자 연속 윈도우만
+  # FIX 4: 실제 동작 — 시작부(t<L-1) pad 자리는 "현재 t 윈도우 인덱스를 복제"하고
+  #   seq_mask=False 로 표시한다(sequence.py). pad_value(0)로 텐서를 채우지 않음.
+  #   pad 위치는 seq_mask=False 로 보호되므로 값은 무의미. pad_value 는 현재 미사용
+  #   (호환성 위해 키만 유지). 0 채움 인코딩은 모델 단에서 mask 적용으로 처리.
+  pad_value: 0.0            # (미사용: 위 설명 참조. seq_mask 로 pad 보호)
+  # mask 텐서(seq_mask)로 pad 위치 표시
+
+# ── bin→1D 호흡 추출 (ARCHITECTURE §3, EDA R6) ─────────────────────────────
+resp_extraction:
+  source: "bpf_radar"       # {bpf_radar, peak_bin_bpf}
+                            #   bpf_radar    : bpf_com/bpf_tv 직접 사용 (권장, R6)
+                            #   peak_bin_bpf : raw peak-bin 추출 후 0.2~0.5Hz BPF
+  bpf_low_hz: 0.2
+  bpf_high_hz: 0.5
+  bpf_order: 4
+  peak_bin_neighbors: 0     # peak_bin_bpf 모드에서 ±k bin 평균 (0=단일)
+
+# ── Gate / imputation 메타 (EDA §6-4) — 파이프라인은 통계만 노출 ────────────
+# FIX 4: 아래 키는 **Phase 2+ 모델/게이트 forward 에서 사용** 예정(현 Phase 1 파이프라인은
+#        값만 보존, 미소비). 데드 아님 — 제거 금지.
+gate_meta:
+  imputation_snr_threshold: 12.2   # SNR < 12.2dB (하위 ~10%) → 모델 단 imputation 분기 (Phase 2+)
+  soft_alpha_tau: 2.0              # 게이트 soft α 온도 (Phase 2+ 모델/loss)
+
+# ── DataLoader ──────────────────────────────────────────────────────────────
+loader:
+  batch_size: 16
+  num_workers: 0            # Windows: h5py + multiprocessing 충돌 방지 위해 0 권장
+  shuffle_train: true
+  drop_last: false
+
+# ── 클래스 불균형 (EDA R9: 1.0~1.3, 경미) ──────────────────────────────────
+# FIX 4: use_weighted_ce 와 dataset.class_weights() 는 **Phase 2+ loss(CE) 에서 소비** 예정.
+#        현 Phase 1 파이프라인은 미사용(데드 아님 — 제거 금지).
+class_balance:
+  use_weighted_ce: false    # 기본 off (균형). Phase 2+ loss 에서 train 분포 가중치 적용 옵션
+  num_classes: 14

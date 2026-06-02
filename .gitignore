@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# 학습 산출물 (코드 아님 — 서버에서 생성)
+checkpoints/*.ckpt
+checkpoints/*.pt
+checkpoints/*.pth
+runs/
+logs/
+*.log
+events.out.tfevents.*
+
+# 데이터 (전송은 별도 — git 에 넣지 않음)
+*.mat
+
+# OS
+.DS_Store
+Thumbs.db
+
+# .gitkeep 은 추적(빈 디렉토리 구조 유지)
+!**/.gitkeep
