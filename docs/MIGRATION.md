@@ -65,7 +65,7 @@
 
 ## D. 서버 도착 후 한 줄 요약 순서
 ```
-git clone <repo> && cd UWB_SNN_Model
+git clone https://github.com/Elechun/UWB-BIOPAC-Spikformer-.git && cd UWB-BIOPAC-Spikformer-
 # PyTorch (서버 CUDA 맞춰) → pip install -r requirements.txt → (선택) cupy
 export UWB_DATA_DIR=/data/uwb_biopac        # .mat + subject_mapping.csv 전송해 둔 경로
 python src/data/mat_loader.py               # 45명 로드 확인
