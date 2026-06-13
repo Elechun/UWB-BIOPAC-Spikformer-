@@ -45,19 +45,49 @@ gate:
   imputation_snr: 12.2  # = data.gate_meta.imputation_snr_threshold. max(snr)<thr → imputation.
   soft_alpha_tau: 2.0   # = data.gate_meta.soft_alpha_tau. sigmoid(logit/τ).
   max_shift: 5          # phase_align 정수 지연 탐색 범위 ±5 프레임.
+  use_snr: true         # v2: false 권장(SNR 무효 판명, §3-2). true=v1 동작.
+
+# ── v2 ★ Learnable Location-Conditioned Adaptive Bin-Band (§3-2 novelty 핵심) ─
+# enabled=false → v1 Path B 보존(기존 동작). true → 배치에 resp_bins_com/tv (B,51,361) 필요.
+adaptive_band:
+  enabled: false        # ★ v2 토글. 본 학습 시 true (+pipeline resp_bins_* 제공).
+  hidden: 32            # band MLP 은닉.
+  init_mu: 230.0        # μ 초기 bin (데이터 peak-bin 평균대; EDA 후 갱신).
+  init_width: 8.0       # w 초기 폭(bin, ±4 상당).
+  min_width: 2.0        # 폭 하한(softplus 후 가산).
+  tau_b: 3.0            # band edge sharpness (작을수록 hard).
+  per_radar: true       # com/tv 각자 MLP. false=공유 MLP+레이더 id.
+  normalize: true       # Σm 로 나눠 평균화(폭 둔감).
+  loc_emb_dim: 16       # 공유 위치 임베딩 차원 (gate ext_emb 와 공유).
+
+# ── v2: 융합 1D → spike 인코딩 (surrogate, "추출·1D화 후 spike") ──────────────
+spike_encoder:
+  enabled: false        # ★ v2 토글. true 면 Head3 입력이 spike train.
+  surrogate_alpha: 2.0  # ATan surrogate gradient 기울기.
+  init_scale: 1.0       # 입력전류 affine scale 초기(정규화 후 z≈±1 → ~1 → threshold 근방).
+  init_shift: 1.0       # 입력전류 affine shift 초기(>0 → 초기 발화 보장).
+  normalize: true       # per-sample z-score(시간축). raw-BPF 융합 1D(std~0.002) 붕괴→발화0
+                        #   →grad0 방지(runtime FIX 2026-06-03). false 면 raw affine(v1식).
 
 # ── Head3 (호흡 spike) ──────────────────────────────────────────────────────
 head3:
   hidden: 16            # Conv1d 채널 (경량).
-  # §6 ablation: {gate_blended (제안,(e)), com_only ((a)), tv_only ((b)), mean ((c))}
+  # ablation: {gate_blended (제안), adaptive_band (v2 별칭), com_only, tv_only, mean}
   resp_source: "gate_blended"
+  bpm_bias_init: 0.0    # v2: rr_bio z-score 정규화 → 0 (21.1 제거). v1 호환 21.1 가능.
 
 # ── Loss (멀티태스크) — ARCHITECTURE §3 L = α·CE(loc)+β·CE(act)+γ·L_resp ──────
 loss:
   alpha_loc: 1.0        # 위치 CE 가중.
   beta_act: 0.0         # 활동 CE 가중. v1 β=0 휴면 (R4).
   gamma_resp: 1.0       # 호흡 손실 가중.
-  lambda_bpm: 0.1       # L_resp 내 BPM 회귀 MSE 가중.
+  lambda_bpm: 0.1       # L_resp 내 BPM 회귀 MSE 가중. v2 스윕 {0.1,0.5,1} (후속).
   resp_method: "corr"   # {corr (v1 기본, 위상불변), van_rossum, soft_dtw (훅/스텁)}.
   use_weighted_ce: false  # EDA R9: 균형이라 기본 off. data.class_weights() 활용 옵션.
   van_rossum_tau: 5.0   # van_rossum 커널 시상수 (프레임 단위). resp_method=van_rossum 시.
+  # v2 BPM 처방(§3-2): rr_bio z-score 정규화. null 이면 raw MSE(v1). EDA: 평균21.1·std2.2.
+  bpm_norm_mean: null   # 예 21.1. v2 활성 시 설정.
+  bpm_norm_std: null    # 예 2.2.
+  # v2 라운드2: μ aux anchor 가중 (band μ → energy-centroid 타깃 지도). 0=비활성(라운드1).
+  #   adaptive_band.enabled=true 일 때만 효과. 권장 시작 1.0 (스윕 {0.5,1,2}).
+  lambda_band: 0.0

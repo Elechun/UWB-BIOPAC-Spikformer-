@@ -16,8 +16,9 @@ logs/
 *.log
 events.out.tfevents.*
 
-# 데이터 (전송은 별도 — git 에 넣지 않음)
+# 데이터 (전송은 별도 — git 에 넣지 않음. 서버는 data/ 로컬 배치 + UWB_DATA_DIR 로 지정)
 *.mat
+data/
 
 # OS
 .DS_Store

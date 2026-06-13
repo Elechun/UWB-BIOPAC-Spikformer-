@@ -14,6 +14,9 @@ h5py==3.13.0
 PyYAML==6.0.2
 timm==1.0.24
 spikingjelly==0.0.0.0.14
+tensorboard          # spikingjelly 0.0.0.0.14 의 cu_kernel_opt 가 transitive import.
+                     #   누락 시 neuron.py 의 `import cupy` 블록이 통째로 실패하여
+                     #   backend='cupy' 가 "CuPy is not installed" 로 오인 거부됨(실제론 설치됨).
 
 # ── [PyTorch] 서버 CUDA 에 맞춰 설치 (아래는 개발 환경=CUDA 11.8 기준) ──────
 # CUDA 11.8 (개발 환경과 동일):

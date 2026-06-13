@@ -166,6 +166,75 @@ def radar_resp_peak_bin(raw: SubjectRaw, radar: str, half_sec: float,
     return out
 
 
+def radar_resp_allbins(raw: SubjectRaw, radar: str, half_sec: float,
+                       resp_len_target: int, fs_uwb: float,
+                       low_hz: float, high_hz: float, order: int) -> np.ndarray:
+    """
+    v2 per-bin 호흡 추출 — 모든 range bin(361) 보존.
+
+    ARCHITECTURE §3-2 (v2 Adaptive Bin-Band Selector) 용. 모델이
+    `resp_1D_r(t) = Σ_b m_r[b]·resp_bins_r[t,b]` (soft 연속 band 마스크 m_r)로
+    bin 가중 병합하므로, 각 bin의 호흡대역 신호를 윈도우별로 보존해 넘긴다.
+
+    추출 방식 (기존 radar_resp_peak_bin 패턴 일반화 — bin 차원만 보존):
+      1. com_final/tv_final (T,361) 각 bin 열에 0.2~0.5Hz BPF를 **full time series**에
+         적용(zero-phase sosfiltfilt). 윈도우 51샘플 직접 BPF는 padlen 부족 → full 후
+         슬라이스(R6·기존 패턴). vectorized: sosfiltfilt(axis=0)로 361 bin 일괄.
+      2. 윈도우 w 중심 tc=snr_window_centers[w] ±half_sec 를 time_final 기준 슬라이스.
+      3. resp_len_target(=51) 길이로 bin별 np.interp 리샘플.
+
+    정규화: **raw 단위(BPF만 적용, 추가 z-score 없음)**. BPF가 DC/저주파 드리프트를
+      제거해 bin 간 비교 가능한 zero-mean 신호를 만들고, 모델의 band 병합 후 다시
+      BPF/인코딩하므로 fold 통계 정규화 불요(누수원 제거). 윈도우별/피험자별 정규화는
+      모델측 또는 후속 결정에 위임. → 누수 무관(통계 fit 없음).
+
+    radar ∈ {'com','tv'}. 반환 (W, resp_len_target, 361) f64.
+      축 순서 = (윈도우 W, frames=resp_len_target=51, bins=361).
+      배치 __getitem__ 에서 target t 한 장 → (51,361), collate 후 (B,51,361).
+    """
+    mat = raw.com_final if radar == "com" else raw.tv_final   # (T, 361)
+    tfin = raw.time_final
+    T, n_bins = mat.shape
+    W = raw.n_windows
+
+    # 1. 모든 bin에 BPF (full time series, axis=0=time). bandpass_resp 와 동일 sos.
+    nyq = fs_uwb / 2.0
+    lo = max(low_hz / nyq, 1e-4)
+    hi = min(high_hz / nyq, 0.999)
+    x = mat.astype(np.float64)                                # (T, 361)
+    if hi > lo:
+        sos = butter(order, [lo, hi], btype="bandpass", output="sos")
+        n_sections = sos.shape[0]
+        padlen = 3 * (2 * n_sections + 1)
+        if T > padlen:
+            try:
+                x = sosfiltfilt(sos, x, axis=0)               # (T, 361) bin별 BPF
+            except ValueError:
+                pass   # 짧은 신호 폴백: raw 유지
+    # x: (T, 361) BPF 적용본 (또는 폴백 raw)
+
+    out = np.zeros((W, resp_len_target, n_bins), dtype=np.float64)
+    xt = np.linspace(0.0, 1.0, resp_len_target)
+    for w in range(W):
+        tc = float(raw.snr_window_centers[w])
+        i0 = int(np.searchsorted(tfin, tc - half_sec))
+        i1 = int(np.searchsorted(tfin, tc + half_sec))
+        i0 = max(i0, 0)
+        i1 = min(max(i1, i0 + 2), T)
+        seg = x[i0:i1, :]                                     # (n_seg, 361)
+        n_seg = seg.shape[0]
+        if n_seg < 2:
+            continue
+        # 균일 격자 선형 리샘플(모든 bin 동일 매핑) → 인덱스 1회 계산 후 벡터 gather.
+        # xt∈[0,1] 를 [0,n_seg-1] 위치로 사상, lower idx + frac 으로 선형보간.
+        pos = xt * (n_seg - 1)                                 # (resp_len_target,)
+        lo_i = np.floor(pos).astype(np.intp)
+        hi_i = np.minimum(lo_i + 1, n_seg - 1)
+        frac = (pos - lo_i)[:, None]                           # (resp_len_target,1)
+        out[w] = seg[lo_i] * (1.0 - frac) + seg[hi_i] * frac   # (resp_len_target,361)
+    return out
+
+
 def extract_radar_resp(raw: SubjectRaw, radar: str, cfg_resp, half_sec: float,
                        resp_len_target: int, fs_uwb: float) -> np.ndarray:
     """resp_extraction.source 디스패처."""

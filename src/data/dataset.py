@@ -20,7 +20,20 @@ Dataset / DataLoader / 정규화 — 멀티태스크 배치.
   snr_com     : (L,)  f32 / snr_tv (L,) f32  — 게이트 입력(윈도우 스칼라)
   pb_com      : (L,)  int / pb_tv (L,) int   — peak bin(시퀀스)
   resp_gt     : (L_resp,) f32  — 현재 t 호흡 GT segment (인코딩 전 파형 또는 인코딩 spike)
-  resp_radar_com/tv : (H_t_resp,) f32 — 현재 t 레이더 1D 호흡(Path B 입력 후보)
+  resp_radar_com/tv : (H_t_resp,) f32 — 현재 t 레이더 1D 호흡(v1 Path B 입력, 단일 1D)
+  resp_bins_com/tv : (51, 361) f32    — 현재 t per-bin 호흡 윈도우(v2 §3-2, Adaptive
+                  Bin-Band Selector 입력). 축=(frames=51, bins=361). raw 단위(bin별
+                  0.2~0.5Hz BPF만, 추가 정규화 없음 → 누수 무관). 모델이
+                  Σ_b m[b]·resp_bins[:,b] 로 band 가중병합. v1 resp_radar_* 와 공존.
+  resp_bins_seq_com/tv : (L, 51, 361) f32 — v2.1 §3-2. causal L-시퀀스 [t-L+1..t] 각
+                  member chunk 의 per-bin 호흡 윈도우. resp_bins_com/tv 를 member_w 로
+                  인덱싱(중복 추출 없음). pad chunk(seq_mask=False) 자리는 현재 t 복제
+                  (어차피 모델/손실에서 seq_mask 로 마스킹). seq_mask 와 정렬.
+                  sanity: resp_bins_seq_*[-1] == resp_bins_*(현재 t).
+  resp_gt_seq : (L, 750) f32          — v2.1 §3-2. 각 member chunk 의 BIOPAC 호흡 GT
+                  segment(raw 파형, resp_gt_segments 재사용). 모델이 seq_mask 유효
+                  chunk 만 시간순 concat → 긴 호흡 GT(6/9초)로 특징 손실. pad 자리는
+                  현재 t 복제(마스킹됨). 현재 t resp_gt(인코딩됨)와 별개 — 이쪽은 raw.
   rr_bio      : scalar f32  [BPM]      — 전역 BPM GT(현재 t 동일값).
                   R3 주의: 3s 윈도우는 BPM 추정에 짧음 → 윈도우별 BPM 대신 전역 rr_bio 사용이
                   의도된 설계(코드 변경 불요). 평가는 호흡 특징(peak interval/ZCR/BPM) 기준.
@@ -38,7 +51,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from alignment import extract_radar_resp, resp_gt_segments
+from alignment import extract_radar_resp, radar_resp_allbins, resp_gt_segments
 from config import DataConfig
 from encoding import encode_input, encode_resp
 from mat_loader import SubjectRaw, list_subject_files, load_subject
@@ -66,6 +79,9 @@ class SubjectWindowStore:
     resp_com: np.ndarray  # (W, H_t_resp) f64 레이더 1D 호흡(com)
     resp_tv: np.ndarray   # (W, H_t_resp) f64
     rr_bio: float
+    # v2 (ARCHITECTURE §3-2): per-bin 호흡 윈도우 (Adaptive Bin-Band Selector 입력)
+    resp_bins_com: np.ndarray  # (W, 51, 361) f32  bin별 BPF 호흡, raw 단위
+    resp_bins_tv: np.ndarray   # (W, 51, 361) f32
 
     @property
     def W(self) -> int:
@@ -85,6 +101,14 @@ def build_store(raw: SubjectRaw, cfg: DataConfig) -> SubjectWindowStore:
     resp_tv = extract_radar_resp(raw, "tv", cfg.resp_extraction,
                                  cfg.window.half_sec,
                                  cfg.window.target_radar_frames, cfg.fs.uwb)
+    # v2 per-bin 호흡 윈도우 (§3-2). BPF 파라미터는 resp_extraction 재사용.
+    rb = cfg.resp_extraction
+    resp_bins_com = radar_resp_allbins(
+        raw, "com", cfg.window.half_sec, cfg.window.target_radar_frames,
+        cfg.fs.uwb, rb.bpf_low_hz, rb.bpf_high_hz, rb.bpf_order).astype(np.float32)
+    resp_bins_tv = radar_resp_allbins(
+        raw, "tv", cfg.window.half_sec, cfg.window.target_radar_frames,
+        cfg.fs.uwb, rb.bpf_low_hz, rb.bpf_high_hz, rb.bpf_order).astype(np.float32)
     return SubjectWindowStore(
         sub_id=raw.sub_id,
         com_win=ws.com_win, tv_win=ws.tv_win, frame_mask=ws.mask,
@@ -92,6 +116,7 @@ def build_store(raw: SubjectRaw, cfg: DataConfig) -> SubjectWindowStore:
         pb_com=ws.pb_com, pb_tv=ws.pb_tv,
         resp_gt=resp_gt, resp_com=resp_com, resp_tv=resp_tv,
         rr_bio=raw.rr_bio,
+        resp_bins_com=resp_bins_com, resp_bins_tv=resp_bins_tv,
     )
 
 
@@ -244,6 +269,20 @@ class UWBWindowDataset(Dataset):
                               threshold_value=cfg.encoding.resp.threshold_value)
         resp_com = st.resp_com[t].astype(np.float32)               # (H_t_resp,)
         resp_tv = st.resp_tv[t].astype(np.float32)
+        # v2 per-bin 호흡 윈도우 (현재 t). (51, 361) f32.
+        resp_bins_com = st.resp_bins_com[t].astype(np.float32)     # (51, 361)
+        resp_bins_tv = st.resp_bins_tv[t].astype(np.float32)
+        # v2.1 per-chunk 시퀀스 (§3-2). member_w 인덱싱(중복 추출 없음, store 슬라이스).
+        #   resp_bins_seq_*: (L,51,361)  /  resp_gt_seq: (L,750). pad 자리는 현재 t 복제
+        #   (member_w 가 pad 를 target_w=t 로 채우므로 자동) → 어차피 seq_mask 로 마스킹.
+        member_arr = np.asarray(member, dtype=np.int64)            # (L,)
+        resp_bins_seq_com = st.resp_bins_com[member_arr].astype(np.float32)  # (L,51,361)
+        resp_bins_seq_tv = st.resp_bins_tv[member_arr].astype(np.float32)    # (L,51,361)
+        resp_gt_seq = st.resp_gt[member_arr].astype(np.float32)    # (L,750) raw 파형
+        # sanity (계약): 마지막 chunk == 현재 t (member[-1]==t, sequence.py 보장)
+        assert member_arr[-1] == t
+        assert np.array_equal(resp_bins_seq_com[-1], resp_bins_com)
+        assert np.array_equal(resp_bins_seq_tv[-1], resp_bins_tv)
 
         return {
             "input_spike": torch.from_numpy(input_spike),          # (L,2,H_t,361) f32
@@ -257,6 +296,11 @@ class UWBWindowDataset(Dataset):
             "resp_gt": torch.from_numpy(resp_gt),                  # (L_resp,)
             "resp_radar_com": torch.from_numpy(resp_com),          # (H_t_resp,)
             "resp_radar_tv": torch.from_numpy(resp_tv),
+            "resp_bins_com": torch.from_numpy(resp_bins_com),      # (51,361) v2
+            "resp_bins_tv": torch.from_numpy(resp_bins_tv),        # (51,361) v2
+            "resp_bins_seq_com": torch.from_numpy(resp_bins_seq_com),  # (L,51,361) v2.1
+            "resp_bins_seq_tv": torch.from_numpy(resp_bins_seq_tv),    # (L,51,361) v2.1
+            "resp_gt_seq": torch.from_numpy(resp_gt_seq),          # (L,750) v2.1
             "rr_bio": torch.tensor(float(st.rr_bio), dtype=torch.float32),
             "sub_id": si.sub_id,
             "target_w": t,
@@ -273,7 +317,10 @@ def collate_fn(batch: List[Dict]) -> Dict:
     out: Dict = {}
     tensor_keys = ["input_spike", "frame_mask", "seq_mask", "label",
                    "snr_com", "snr_tv", "pb_com", "pb_tv",
-                   "resp_gt", "resp_radar_com", "resp_radar_tv", "rr_bio"]
+                   "resp_gt", "resp_radar_com", "resp_radar_tv",
+                   "resp_bins_com", "resp_bins_tv",
+                   "resp_bins_seq_com", "resp_bins_seq_tv", "resp_gt_seq",
+                   "rr_bio"]
     for k in tensor_keys:
         out[k] = torch.stack([b[k] for b in batch], dim=0)
     out["sub_id"] = [b["sub_id"] for b in batch]
@@ -282,7 +329,13 @@ def collate_fn(batch: List[Dict]) -> Dict:
 
 
 def make_dataloader(stores: Dict[str, SubjectWindowStore], subject_ids: List[str],
-                    cfg: DataConfig, norm: NormStats, train: bool) -> DataLoader:
+                    cfg: DataConfig, norm: NormStats, train: bool,
+                    worker_init_fn=None, generator=None) -> DataLoader:
+    """
+    H-2 FIX: worker_init_fn/generator 를 받아 DataLoader 에 전달한다.
+      num_workers>0 일 때 worker 시드/셔플 시드를 train loop 에서 주입해 완전 결정성 확보.
+      기본 None → 기존 호출부(테스트/__main__) 호환 유지(num_workers=0 시 영향 없음).
+    """
     ds = UWBWindowDataset(stores, subject_ids, cfg, norm)
     return DataLoader(
         ds,
@@ -291,6 +344,8 @@ def make_dataloader(stores: Dict[str, SubjectWindowStore], subject_ids: List[str
         num_workers=cfg.loader.num_workers,
         drop_last=(cfg.loader.drop_last and train),
         collate_fn=collate_fn,
+        worker_init_fn=worker_init_fn,
+        generator=generator,
     )
 
 

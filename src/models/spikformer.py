@@ -75,6 +75,32 @@ class Spikformer(nn.Module):
             x = blk(x)
         return x.mean(2)                    # N 평균 → (T, B, C)
 
+    def forward_tokens(self, x: torch.Tensor, range_pool: bool = True) -> torch.Tensor:
+        """
+        cross-attention fusion 용 토큰 노출 (글로벌 풀링 전).
+        x: (B, C=1, H, W) → 토큰 (B, N_tok, C).
+
+        SPS 출력 토큰 N = H_out*W_out 는 (time_out × range_out) 2D 격자를 flatten 한 것이다
+        (SPS.forward 의 `x.flatten(-2)` 가 (H_out,W_out)→N, row-major). range-bin 상보성
+        포착이 목적이므로 **time 축만 평균(range-bin 토큰 유지)** 하면 N_tok = W_out (≈91,
+        maxpool_count=2 기준) 으로 O(N²) 비용을 크게 줄인다. SNN T 축은 평균.
+
+        range_pool=False 면 full token 격자 (N_tok=N) 를 반환(비용 큼; ablation 용).
+        """
+        x = x.unsqueeze(0).repeat(self.snn_T, 1, 1, 1, 1)   # (snn_T,B,C,H,W)
+        x = self.patch_embed(x)             # (T, B, N, C)  N=H_out*W_out
+        for blk in self.block:
+            x = blk(x)                      # (T, B, N, C)
+        x = x.mean(0)                       # T 평균 → (B, N, C)
+        if not range_pool:
+            return x                        # (B, N, C) full grid
+        # N = H_out*W_out (row-major: idx = h*W_out + w) → (B,H_out,W_out,C) → time(H) 평균.
+        B, N, C = x.shape
+        H_out, W_out = self.patch_embed.H, self.patch_embed.W
+        assert N == H_out * W_out, f"token N {N} != H_out*W_out {H_out*W_out}"
+        x = x.view(B, H_out, W_out, C).mean(1)   # time 평균 → (B, W_out, C) range-bin 토큰
+        return x
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, C=1, H, W) — 한 윈도우 2D map
         x = x.unsqueeze(0).repeat(self.snn_T, 1, 1, 1, 1)   # (snn_T, B, C, H, W) rate-coding repeat

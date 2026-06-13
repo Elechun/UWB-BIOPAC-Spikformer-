@@ -267,6 +267,21 @@ def load_subject(path: str, n_bins: int = 361) -> SubjectRaw:
         fs_uwb = _load_scalar(sg, "Fs_uwb") or 17.0
         fs_biopac = _load_scalar(sg, "Fs_biopac") or 250.0
 
+        # ── 절대시계 오프셋 보정 (sub07형, 2026-06-09) ───────────────────────────
+        # 일부 파일(sub07)은 time_final/uwb_time/bio_time 가 절대시계(t0≈30s)로 저장돼
+        # snr_window_centers(0-based, 녹화상대시각)와 origin 이 불일치한다. 윈도잉은
+        # centers 를 bio_time(resp GT)·time_final(radar peak/allbins)·uwb_time(bpf_radar)
+        # 에 각각 searchsorted 하므로, 오프셋이 있으면 초반 윈도우가 t0 프레임에 고착돼
+        # GT 가 2-샘플→보간 ramp→concat=sawtooth 로 깨진다(sub07 확인). 세 축 모두 centers
+        # 기준(0-based)으로 정규화한다. 정상 파일은 time_final[0]≈0 → 임계 5s 미만이라 무영향.
+        _c0 = float(centers[0]) if centers is not None and len(centers) else 0.0
+        if time_final is not None and len(time_final) and float(time_final[0]) - _c0 > 5.0:
+            time_final = time_final - float(time_final[0])
+        if uwb_time is not None and len(uwb_time) and float(uwb_time[0]) - _c0 > 5.0:
+            uwb_time = uwb_time - float(uwb_time[0])
+        if bio_time is not None and len(bio_time) and float(bio_time[0]) - _c0 > 5.0:
+            bio_time = bio_time - float(bio_time[0])
+
     return SubjectRaw(
         sub_id=sub_id, path=path,
         com_final=com, tv_final=tv, labels=labels,

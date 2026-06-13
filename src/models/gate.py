@@ -39,10 +39,20 @@ import torch.nn.functional as F
 
 
 class ContextAwareGate(nn.Module):
+    """v1: SNR(+loc) 게이트. v2(use_snr=False): 위치조건 전용 게이트.
+
+    v2 변경(§3-2 step4): SNR 이 호흡-recon 우위를 못 예측(무효 판명) → loc 중심.
+      use_snr=False 면 게이트 입력에서 SNR 2개를 제거하고 loc emb 만 사용.
+      use_snr=True(기본·v1) 면 종전대로 [snr_com, snr_tv, loc_emb].
+    loc_emb 외부 주입(v2): forward 에 loc_emb_ext 를 주면 내부 self.loc_emb 대신 사용
+      (AdaptiveBinBand 와 동일 loc 표현 공유). loc_logits 만 주면 v1 처럼 내부 임베딩.
+    """
+
     def __init__(self, num_classes: int = 14, loc_emb_dim: int = 16, hidden: int = 32,
                  use_loc: bool = True, detach_loc: bool = True,
                  combine_method: str = "gate", imputation_snr: float = 12.2,
-                 soft_alpha_tau: float = 2.0, max_shift: int = 5):
+                 soft_alpha_tau: float = 2.0, max_shift: int = 5,
+                 use_snr: bool = True, ext_emb_dim: int = 0):
         super().__init__()
         assert combine_method in ("gate", "phase_align"), combine_method
         self.use_loc = use_loc
@@ -51,26 +61,45 @@ class ContextAwareGate(nn.Module):
         self.imputation_snr = imputation_snr
         self.tau = soft_alpha_tau
         self.max_shift = max_shift
+        self.use_snr = use_snr
+        self.ext_emb_dim = ext_emb_dim   # >0 면 외부 loc_emb 차원 (내부 self.loc_emb 미사용)
 
+        snr_in = 2 if use_snr else 0
         if use_loc:
-            self.loc_emb = nn.Linear(num_classes, loc_emb_dim)
-            gate_in = 2 + loc_emb_dim
+            if ext_emb_dim > 0:
+                self.loc_emb = None      # 외부 주입 emb 사용
+                loc_in = ext_emb_dim
+            else:
+                self.loc_emb = nn.Linear(num_classes, loc_emb_dim)
+                loc_in = loc_emb_dim
+            gate_in = snr_in + loc_in
         else:
             self.loc_emb = None
-            gate_in = 2  # SNR-only baseline
+            gate_in = snr_in  # SNR-only baseline (v1). use_snr=False+use_loc=False 는 무의미.
+        assert gate_in > 0, "gate 입력 0차원 (use_snr=False & use_loc=False 금지)"
 
         self.mlp = nn.Sequential(
             nn.Linear(gate_in, hidden), nn.GELU(), nn.Linear(hidden, 1))
 
     def compute_alpha(self, snr_com_t: torch.Tensor, snr_tv_t: torch.Tensor,
-                      loc_logits: torch.Tensor) -> torch.Tensor:
-        # snr_*: (B,), loc_logits: (B,14)
-        feats = [snr_com_t.unsqueeze(-1), snr_tv_t.unsqueeze(-1)]  # (B,1) each
+                      loc_logits: torch.Tensor,
+                      loc_emb_ext: torch.Tensor = None) -> torch.Tensor:
+        # snr_*: (B,), loc_logits: (B,14), loc_emb_ext: (B, ext_emb_dim) (v2 공유 emb).
+        feats = []
+        if self.use_snr:
+            feats += [snr_com_t.unsqueeze(-1), snr_tv_t.unsqueeze(-1)]  # (B,1) each
         if self.use_loc:
-            probs = F.softmax(loc_logits, dim=-1)
-            if self.detach_loc:
-                probs = probs.detach()
-            feats.append(self.loc_emb(probs))                      # (B, loc_emb_dim)
+            if self.ext_emb_dim > 0:
+                assert loc_emb_ext is not None, "ext_emb_dim>0 인데 loc_emb_ext 없음"
+                e = loc_emb_ext
+                if self.detach_loc:
+                    e = e.detach()
+                feats.append(e)                                    # (B, ext_emb_dim)
+            else:
+                probs = F.softmax(loc_logits, dim=-1)
+                if self.detach_loc:
+                    probs = probs.detach()
+                feats.append(self.loc_emb(probs))                  # (B, loc_emb_dim)
         g = torch.cat(feats, dim=-1)                               # (B, gate_in)
         logit = self.mlp(g).squeeze(-1)                            # (B,)
         alpha = torch.sigmoid(logit / self.tau)                    # (B,) ∈[0,1]
@@ -110,8 +139,8 @@ class ContextAwareGate(nn.Module):
 
     def forward(self, snr_com_t: torch.Tensor, snr_tv_t: torch.Tensor,
                 loc_logits: torch.Tensor, resp_com: torch.Tensor,
-                resp_tv: torch.Tensor) -> dict:
-        alpha = self.compute_alpha(snr_com_t, snr_tv_t, loc_logits)   # (B,)
+                resp_tv: torch.Tensor, loc_emb_ext: torch.Tensor = None) -> dict:
+        alpha = self.compute_alpha(snr_com_t, snr_tv_t, loc_logits, loc_emb_ext)  # (B,)
         a = alpha.unsqueeze(-1)                                       # (B,1)
 
         if self.combine_method == "gate":

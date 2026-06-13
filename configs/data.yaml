@@ -11,7 +11,7 @@ paths:
   glob_pattern: "SyncData_sub*.mat"
 
 # ── 제외 피험자 (ARCHITECTURE §2-1) ─────────────────────────────────────────
-exclude_subjects: ["sub29"]   # sub29 손상: 처리 필드 전부 결측 → v1 사용 불가
+exclude_subjects: ["sub29", "sub46", "sub07"]   # sub29 손상(필드 결측). sub46: 사용자 제외(2026-06-05) held-out붕괴·최저SNR·rr극단. sub07: 사용자 제외(2026-06-11) — plot 확인 결과 데이터 사용불가(시간축 alias 버그는 로더 패치로 고쳤으나 원자료 자체 불량 판단). → 43명 사용.
 
 # ── 샘플레이트 / 윈도잉 (ARCHITECTURE §1, EDA 확정) ──────────────────────────
 fs:

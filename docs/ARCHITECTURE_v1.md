@@ -44,11 +44,13 @@
 | 활동 라벨 | fall/sit/move | 없음 → **`labels` 전이로 파생 가능** | **Head 2 = 경량 보조**(정지/이동 2-class, 작은 β, 정지 집중) |
 | Temporal 길이 | 3 (`t-2~t`) | — | **L ∈ {2,3,4,5} 스윕** 후 best (기본 3) |
 | 윈도우 | 3s | **피험자별 W개**(sub01=98, sub04=113…) ≈ 2.6~3.0s | **피험자별 가변 윈도우**(W=len(labels)) |
-| 피험자 수 | 46 | **sub29 손상**(처리 필드 결측) | **sub29 제외 → 45명 사용** |
+| 피험자 수 | 46 | **sub29 손상**, **sub46·sub07 제외**(사용자 결정) | **sub29·sub46·sub07 제외 → 43명 사용** |
 
 ### 2-1. 데이터 이질성 주의 (스캔 46파일 결과)
 로더는 아래 drift를 **정규화/방어**해야 한다(파일마다 필드셋이 다름):
 - **sub29(`SyncData_sub29_38_CBG.mat`) 제외**: `com_final/tv_final/labels/snr_*/bio_final` 등 처리 필드 전부 결측, `*_preprocessed`+biopac만 존재 → v1 사용 불가.
+- **sub46 제외(2026-06-05, 사용자 결정)**: 데이터 손상은 아니나 held-out에서 일관 붕괴(loc off-by-one + BPM collapse), COM/TV 최저 SNR 쌍, rr 극단값 → 코호트에서 영구 제외.
+- **sub07 제외(2026-06-11, 사용자 결정)**: plot 확인 결과 원자료 사용불가 판단(시간축 alias 버그는 mat_loader 패치로 정정했으나 원본 데이터 자체 불량). 영구 제외. **이후 모든 학습·평가·split은 43명 기준.** `configs/data.yaml exclude_subjects: ["sub29","sub46","sub07"]`.
 - **호흡 GT 네이밍 혼재**: 45파일은 `bio_final`/`bpf_bio_final`, **sub02·sub07은 `biopac_final`/`biopac_time_final`** → 로더에서 alias 처리.
 - **라벨 네이밍 혼재**: 위치 GT는 `labels`(45파일) 사용. `label_train`(4파일)/`label_train_default`(42파일)는 14칸 템플릿(미사용).
 - **길이 가변 (의도됨)**: 시간 길이 T(`com_final` 행수)도, 윈도우 수 W(`labels` 길이)도 피험자마다 다름. 쓸 수 있는 구간만 크롭한 결과 → 고정 길이 가정 금지. 배치는 가변 길이 처리(per-subject 윈도잉 후 윈도우 단위로 모음, 필요 시 시퀀스 pad+mask).
@@ -94,9 +96,78 @@
 - **두 레이더 결합 2종(ablation, 둘 다 구현)**: (1) **gate blend** `resp = α·resp_com+(1−α)·resp_tv` (주의: 역위상36% → 위상 안 맞으면 상쇄, 그래서 (2) 필요); (2) **phase-aligned blend**: 부호(±)·지연 정렬 후 α 가중합. baseline 비교용 **SNR-only 게이트**(loc emb 제거)도 config로.
 - **Imputation 분기**: `max(snr_com_t,snr_tv_t) < imputation_snr(12.2)` → 이전 유효 윈도우 resp 또는 temporal feat 기반 복원으로 대체(`seq_mask` 활용).
 - **Head3(호흡, spike 도메인)**: 결합된 1D 호흡 → spike 인코딩 → spike train 출력. GT `resp_gt`(데이터에서 이미 spike 인코딩됨, threshold). **Head3 입력원 = `head3.resp_source` config(FIX H4, 2026-06-01)**: `{gate_blended(제안,§6(e)) | com_only(§6(a)) | tv_only(§6(b)) | mean(§6(c))}` — §6 호흡 ablation (a)(b)(c) 를 이 옵션으로 실행. (d)SNR-only/(e)위치게이트는 `gate.use_loc` 로 커버.
-- **L_resp v1 기본 = 위상불변 corr 손실 `(1−|corr(pred,gt)|)` + λ·BPM회귀 MSE(pred_bpm vs 전역 `rr_bio`)**. ablation: (A) van Rossum spike 거리, (B) soft-DTW. (§5 열린항목 — 기본만 우선 구현, A/B 훅 남김.)
+- **L_resp 위계 (★ H1, 2026-06-05 갱신, `reports/plans/resp_loss_redesign.md` §2):**
+  - **주도 = dominant-frequency soft-argmax 매칭** `L_domfreq = (f̂(pred)−f̂(gt))²` (`L_domfreq`, resp.py). band[0.1,0.6]Hz rfft power 의 soft-argmax(temp) 로 기본주파수 f0 를 미분가능 회귀. 진단(`v21_resp_feature_eval.md`): `1−|corr|` 는 scale·sign 불변이라 고주파를 더해도 정규화가 흡수 → 학습 중 pred 가 GT(2.75s)보다 ~2배 빠르게 진동(1.1~1.3s)하는 구조적 드리프트 → corr 를 주도에서 강등하고 f0 직접 회귀로 차단.
+  - **보조 = 위상불변 corr `(1−|corr(pred,gt)|)`** (파형 형태 anchor, 상수해/단일사인 붕괴방지로 `lambda_corr≥0.2`) + λ·BPM회귀 MSE(pred_bpm vs 전역 `rr_bio` z-score) + (선택)`L_freq` 스펙트럼 분포.
+  - **★ per-window rate-tracking surrogate (H1', 2026-06-06, `reports/analysis/h1_perwindow_diag.md`):** L_domfreq 가 배치 *평균* f̂ 만 맞추고 per-window *추적*(corr)을 못 흘려 pred f̂ 이 변동은 하나 GT 와 무동기(corr −0.06). 두 항 추가(resp.py):
+    - `L_ratecorr = 1 − pearson(f̂(pred), f̂(gt))` — 배치 내 윈도우별 dominant-freq 의 Pearson 상관 손실(어느 윈도우가 빠르고 느린지 GT 순서대로 정렬). f̂ 은 `_f_hat` 공유 헬퍼(L_domfreq 와 동일 정의). mask-aware, 유효표본<2 → 0. **★ 배치 상관이라 batch_size 8 이면 표본≤8 로 noisy → 큰 effective batch(≥16) 권장.**
+    - `L_zcr = mean_w (zcr_soft(pred) − zcr_soft(gt))²`, `zcr_soft(x)=mean_t 0.5·|tanh(k·x̂_t)−tanh(k·x̂_{t+1})|` (x̂=zero-mean·RMS 정규화). 미분가능 영교차율 직접 타깃(리듬). zcr_soft ≈ hard ZCR(2f/fr), 2배 빠른 신호 ~2배(self-check 검증).
+  - `resp_total = lambda_domfreq·L_domfreq + lambda_corr·(1−|corr|) + lambda_ratecorr·L_ratecorr + lambda_zcr·L_zcr + lambda_bpm·BPM + lambda_freq·L_freq`. **기본값 `lambda_domfreq=0, lambda_corr=1.0, lambda_ratecorr=0, lambda_zcr=0` → 기존 corr 주도 동작 그대로(backward-compat)**. H1 켜기 = `configs/model_v2_1_h1.yaml`. E4(첨예화만) = `model_v2_1_h1_e4.yaml`, E5(추적손실) = `model_v2_1_h1_e5.yaml`(lambda_ratecorr=1.0, lambda_zcr=0.5).
+  - **★ 제약**: `L_domfreq`·`L_ratecorr`·`L_zcr` 는 concat(L2 6초+, `temporal_concat.enabled`) 경로에서만 적용 — 3초 단일윈도우는 f0·리듬특징 미정의(peak<1) → skip(0). corr 는 양 경로 공통.
+  - ablation 훅: (A) van Rossum spike 거리, (B) soft-DTW (§5 열린항목, 스텁).
+- **모델선택 규칙 (★ H2):** best.pt 기준은 `train.model_select_metric` config —
+  - `loc_acc`(기본, 기존): max val loc_acc.
+  - `rhythm_combo`: `loc_acc ≥ rhythm_loc_floor`(기본 0.85) 가드 하에서 `|PIM_pred_mean − PIM_gt_mean|`(peak-to-peak interval 오차) 최소 epoch 을 best 로 선택(드리프트 회피). `train.early_stop_patience>0` 이면 해당 기준 개선 정체 시 정지. PIM/ZCR 산출은 `src/eval/resp_features.py` 공용(eval 과 동일 로직).
 
 **조립**: 최상위 `UWBSNNModel`이 배치 dict→ logits_loc(B,14), (act 스캐폴드), resp_pred/α/imputation_mask, pred_bpm 반환. 매 forward/backward 후 `functional.reset_net` 호출.
+
+## 3-2. v2 재설계 — Learnable Location-Conditioned Adaptive Bin-Band Extractor (2026-06-03 확정)
+> v1 §6 fold0 실험이 메인 novelty(SNR 기반 위치조건 게이트)를 **반증**한 뒤 사용자 지시로 Path B를 재설계. **§3·§3-1의 Path A(위치)는 유지**, Path B(호흡)만 교체. 근거: `reports/analysis/s6_*`, `reports/eda/resp_extraction_ceiling.md`, `reports/eda/resp_heatmap_*.png`. 모두 config 토글/ablation.
+
+**v1 Path B를 교체하는 이유 (데이터 근거):**
+- **게이트의 전제가 틀렸다**: `corr(SNR 우위, 호흡 recon 우위) ≈ 0`(전체 45명 0.005, fold0 0.11은 소표본). SNR은 "어느 레이더가 호흡을 더 잘 잡나"를 예측 못함 → SNR 입력 게이트는 mean을 못 이김(§6 6모델 전부 |corr| 0.44~0.48 천장 포화).
+- **진짜 레버 = 영역 선택**: oracle(윈도우별 최적 레이더+추출) |corr| 중앙값 **0.768**(현재 0.52 대비 +0.25). 신호레벨 평균/SNR가중 fusion은 무효(~0.55). 단일-bin 추출이 천장 원인 — 히트맵상 호흡은 **연속된 여러 range bin에 분산**.
+- 결론: **"어느 연속 bin 구간을 호흡 신호로 병합하는가"를 위치조건으로 학습**하는 것이 핵심. multi-bin 고정(±2)은 +0.045 보조 레버일 뿐, 학습형 적응 선택이 oracle 0.77을 노린다.
+
+**Path B v2 데이터 흐름 (레이더별 band + 게이트 융합, 위치조건):**
+1. **위치 임베딩**: Head1 logits(detach) → `loc_emb`. (위치 그래디언트 오염 방지, ablation으로 non-detach.)
+2. **Adaptive Bin-Band Selector (★ 신규 novelty 핵심, 레이더별)**: `loc_emb → MLP → (μ_r, w_r)` (r∈{com,tv}). 361 bin 위 **soft 연속 band 마스크** `m_r[b] = σ((b−(μ_r−w_r/2))/τ_b)·σ((μ_r+w_r/2−b)/τ_b)` — μ,w에 대해 **미분가능**, 정의상 **연속 구간** 보장. μ,w는 학습으로 "window size(=폭)·위치"를 연속 조정. (초기화: μ≈데이터 peak-bin 평균, w≈±2~5 bin. 경계 클램프 [0,360].)
+3. **bin→1D 병합**: `resp_1D_r(t) = Σ_b m_r[b]·X_r[t,b]` (X_r = com/tv_final, 윈도우 51프레임×361bin) → 레이더별 1D 호흡. 이후 0.2~0.5Hz BPF.
+4. **위치조건 게이트 융합 (v1 게이트 유지·재활용)**: `loc_emb`(+선택적 보조 신호) → α → `resp_1D = α·resp_1D_com+(1−α)·resp_1D_tv` (또는 phase_align). **게이트 입력은 위치조건 유지**(SNR은 무효로 판명 → loc 중심, 후속 recon-품질 대리지표 추가 여지).
+5. **1D → spike 인코딩 (사용자 요구)**: 융합된 1D 호흡을 **추출·1D화 후 spike로 인코딩**(surrogate gradient로 미분가능) → spike train.
+6. **Head3**: spike train → 호흡 spike 출력 + BPM 회귀.
+
+**위치 분류(Path A)**: §3-1 그대로 — 3초 윈도우의 **모든 bin(51×361)을 spike**로 공유 Spikformer가 평가(사용자 확인: "모든 bin·spike 데이터 사용"). 적응 band는 **호흡 경로에만** 적용.
+
+**BPM 헤드 처방 (별도 치명결함 동시 수정)**: §6 진단 — pred_bpm이 5모델 전부 상수해 붕괴(≈train 평균 21.1, GT std 2.2). 수정: (a) rr_bio **z-score 정규화**(상수해 손실바닥 제거), (b) BPM 헤드 **bias init 21.1 제거**, (c) λ_bpm 스윕{0.1→0.5,1}. rr-stratified MAE로 재평가.
+
+**계약 영향**: §6 novelty 판정기준 갱신(아래 §6 참조). off-by-one(sub46 class5-11 −1 시프트)은 별도 파이프라인 audit(§4 정렬). resp_source/gate config는 v2에서도 ablation 축으로 유지(고정 single-bin vs 적응 band 비교 = 신규 핵심 ablation).
+
+### v2-hybrid (2026-06-05) — bin 선택 재설계: 위치 prior + energy attention
+> loc_mlp(μ=MLP(loc_emb) 단독)이 호흡 아치 추적 약함(held-out corr COM 0.40/TV 0.73,
+> `reports/analysis/adaptive_window_arch_sub24.png`: cyan μ 가 빨강 energy-centroid 를
+> sluggish 추종, 진폭 압축). 실제 호흡 energy-centroid 는 데이터에 깨끗이 정의돼 완벽 추적됨
+> → **에너지를 직접 attention 으로 보되 위치로 영역을 제한**하면 정밀+robust. config 토글.
+
+**select_mode (`adaptive_band.select_mode`): `loc_mlp`(구, 보존) | `energy_attn` | `hybrid`(신규 기본)**
+- **hybrid 흐름(레이더별 r)**: ① 위치 prior `loc_emb→MLP→(μ_prior_r,w_prior_r)`(기존 메커니즘
+  재사용, 거친 영역 제한) → bias `bias_r[b]=−((b−μ_prior_r)/(w_prior_r·prior_k))²`. ② per-bin
+  content 점수 `s_r[b]`(scorer: `energy`=log Σ_t x² affine, 또는 `conv`=작은 Conv1d(time)).
+  ③ 결합 attention `a_r[b]=softmax_b(s_r[b]/τ_a + bias_r[b])`. ④ 추출 `resp_1D_r(t)=Σ_b a_r[b]·X_r[t,b]`.
+  ⑤ 유효 μ `mu_eff_r=Σ_b b·a_r[b]`(attention centroid, viz/평가), `w_eff_r`=attention std.
+- **L_band anchor**: hybrid 면 **μ_prior** 에 적용(prior 가 영역만 맞추도록). loc_mlp 면 μ 자체에
+  (종전 동일). `lambda_band`/`lambda_w` 재사용. model.py `band_mu_*`=μ_prior(anchor 대상),
+  `band_mu_eff_*`=mu_eff(viz). config 키: `select_mode, scorer_type, tau_a, prior_k, scorer_hidden, scorer_kernel`.
+- **self-verify**(`scripts/verify_hybrid_band.py`, synthetic): 학습 전에도 energy_attn corr=1.00·hybrid
+  corr=0.94 로 energy-centroid 추적(loc_mlp range 20bin vs hybrid 176/energy 276bin = loc_mlp 진폭
+  압축 재현). fwd/bwd grad nonzero(prior MLP·scorer·attention), AMP fp32 가드 OK, NaN/Inf 없음.
+- run config: `configs/model_v2hybrid.yaml`(base=v2r3b, select_mode=hybrid, init_width=40 거친 prior,
+  λ_band 2→1·λ_w 0.05 약한 anchor). fold0 재학습 권장(experiment-runner).
+
+### v2.1 (계획, 2026-06-04) — 시간축도 학습형: 2D Adaptive Window (bin × time)
+> 사용자 원래 의도 = window 크기를 **bin축뿐 아니라 시간축도 모델이 학습**. v2는 시간 3초 고정(반쪽). R3(3초≈호흡 1주기→BPM 퇴화) 정면 해결. **bin-only 라운드2 검증(μ가 zone별 호흡 아치 추적) 후 구현.**
+
+**데이터 chunk 모델(확정)**: **1 chunk = 1 input window = 51 frame = 3초 @17Hz.** 한 녹음 ≈ 100 chunk(W≈98). chunk는 `snr_window_centers` 연속 윈도우.
+
+**시간 context 규칙**: 현재 3초만으론 호흡 판단 어려움 → **이전 1~2 chunk(=6/9초, 같은 피험자 연속)를 현재에 붙여 문맥으로 사용.** 녹음 시작부 등 history 없으면 mask(가용 chunk만).
+
+**설계 결정 (2026-06-04 정정 — 사용자 의도: per-chunk 추출 후 concat)**:
+- **per-chunk 추출 + concat (★ 핵심, 이전 "context-only" 폐기)**: 6초는 "front3s+back3s를 담은 하나의 큰 윈도우"가 아니라, **각 3초 chunk를 각자 적응 bin-band 추출**(chunk별 1D, 51 frame) → **시간순 concat → 6초(2 chunk)/9초(3 chunk) 연속 호흡 1D**. 이 **긴 신호로 호흡 특징 평가·손실**. (호흡 특징은 3초선 GT조차 미정의 — peak≤1, FFT 1bin; 6초면 peak≥2 61% → concat이 특징 정의의 전제. 근거 `reports/analysis/resp_feature_preservation.md`.)
+- **★ in-model/in-loss concat**: concat은 모델 forward 안에서, **손실·GT도 concat된 6/9초 호흡 segment**. 그래야 chunk 경계 위상 연속성을 학습. (독립 학습된 3초 출력의 *사후* concat은 경계 불연속으로 악화 — 금지.)
+- **학습형 시간 window 크기**: "몇 chunk(3/6/9초)를 쓸지"를 위치조건부 soft 가중 `g_l`(l=0..L−1, 최근=현재; 가용 history 없으면 seq_mask)로 **학습**. = 사용자 "시간축 크기도 모델이 학습". bin축 μ,w와 합쳐 **2D 적응 window**.
+- **위치별 레이더 선택 유지**: chunk별로도 위치에 따라 COM/TV 적합도가 다름(EDA R5: zone0 COM+10dB, zone8 TV−6.5dB) → 게이트가 위치조건으로 레이더 선택(oracle 0.77 상한). 게이트 입력=위치/recon-품질(SNR 무효).
+- **파이프라인 추가**: resp_bins를 **L-chunk history `(B,L,51,361)` per radar + 가용 mask + 대응 GT segment(concat 길이)** 제공(location용 L-시퀀스 인덱싱·피험자경계·누수규칙 §4 동일). temporal_L({2,3,4,5})이 concat 상한.
+- **μ 진폭(라운드2 한계 처방)**: 라운드2서 μ corr 0.02→0.53(방향 추적) 했으나 진폭 압축(아치 range의 ~1/6). v2.1선 λ_band↑·band MLP 용량↑·w anchor·band warmup으로 μ가 아치를 **완전 추적**하게.
 
 ## 4. 데이터 파이프라인 필수 규칙
 - **Subject-wise split**: 45명(sub29 제외) train/val/test 피험자 **교집합 ∅** (LOSO 또는 grouped K-fold). 윈도우 단위 랜덤 split 금지(누수).
@@ -124,9 +195,10 @@
 ## 6. Novelty / 기여
 저전력·무구속·실시간 헬스케어 모니터링 목적. **Backbone = Spikformer(`reference_model/spikformer` 포팅)**. 프레이밍 확정(2026-06-01).
 
-### ★ 메인 기여 (#3) — Location-conditioned Radar Selection Gate
-SNN의 **위치 예측 + 윈도우 SNR로 두 레이더를 동적 선택/혼합(α)**, 둘 다 저SNR이면 imputation.
-**위치 예측 → 게이트 → 더 나은 레이더 → 호흡 추정**의 causal chain = "사람이 어디 있는지를 알아서 적합한 레이더로 생체신호를 잰다". 단일 레이더/고정 융합 대비 차별점. **모든 실험·ablation의 중심.**
+### ★ 메인 기여 (#3) — Location-conditioned **Adaptive Bin-Band** + Radar Selection (v2, 2026-06-03)
+> v1의 "SNR 기반 게이트"는 §6 fold0서 반증(SNR↔recon 무상관) → **위치조건 학습형 적응 bin-band**로 진화(§3-2). 데이터 근거: oracle(영역선택) |corr| 0.77 vs 현재 0.52, 호흡이 연속 bin에 분산(히트맵).
+SNN의 **위치 예측 → 위치조건으로 (a) 각 레이더의 호흡-rich 연속 bin 구간을 학습 선택(μ,w 미분가능)·1D 병합 → spike화, (b) 두 레이더를 게이트 융합** → 호흡 추정. "사람이 어디 있는지를 알아서, **어느 영역의 어느 레이더로** 생체신호를 잰다". 단일-bin·고정융합·SNR게이트 대비 차별점. **모든 실험·ablation의 중심.**
+- **v1→v2 핵심 변화**: 선택 대상이 "레이더(α)"에서 **"연속 bin 구간(μ,w) + 레이더(α)"**의 2단계로 확장. 게이트 입력은 SNR(무효 판명)→위치조건.
 
 ### 보조 기여
 1. **Spikformer를 UWB 레이더에 적용** — 이미지/DVS→레이더(time×bin), 위치분류 경량화.
@@ -136,9 +208,11 @@ SNN의 **위치 예측 + 윈도우 SNR로 두 레이더를 동적 선택/혼합(
 6. **효율성 정량화** — spike sparsity/SynOps/추정 에너지 vs ANN(저전력 근거). results-analyst가 측정.
 7. **단일 backbone 멀티태스크** — 위치+활동+호흡 공유(엣지 효율).
 
-### 실험 우선순위 (메인=#3 기준)
-- **핵심 검증**: 게이트 유무/방식별 **호흡 추정 성능** 비교 — (a) COM 단독 (b) TV 단독 (c) 고정 평균 융합 (d) SNR-only 게이트 (e) **위치조건 게이트(제안)**. (e)가 최고여야 메인 주장 성립.
-- **causal chain 입증**: 위치 정확도↑ → 게이트 선택 정확도↑ → 호흡 오차↓ 상관 분석. 저SNR/경계 구역에서 이득 집중 확인.
+### 실험 우선순위 (메인=#3 기준, v2 갱신)
+- **v1 §6 결과(완료, fold0)**: (a)com (b)tv (c)mean (d)SNR-gate (e)위치게이트 (f)phase_align 6모델 **전부 |corr| 0.44~0.48 동률**(천장 포화), (e)>나머지 **미성립** → SNR게이트 반증. 상세 `reports/analysis/s6_*`.
+- **v2 핵심 검증 (신규)**: **고정 single-bin 추출 vs 학습형 적응 bin-band(제안)** 비교가 1순위 ablation. (g) 고정 peak-bin (h) 고정 multi-bin(±2) (i) **위치조건 적응 band(제안)** — (i)가 oracle(0.77)에 얼마나 근접하는지. + 적응 band × {레이더별 게이트 융합 / 단일} × {위치조건 / data-driven} ablation.
+- **목표 지표**: 호흡 |corr| 중앙값이 현재 0.52 천장 위로(목표 >0.6, oracle 0.77 상한). **per-zone·저SNR·역위상 strata서 이득 집중** 확인(글로벌 평균은 쉬운 다수에 가려짐 — §6 교훈).
+- **BPM**: 정규화 처방(§3-2) 후 rr-stratified MAE로 상수해 탈출 확인.
 - 보조 기여(SNN 경량화 #1·#6)는 효율성 지표로 별도 입증.
 
 ## 7. Phase 0 EDA 결과 반영 (2026-06-01, 45명 전수)
