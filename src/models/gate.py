@@ -52,7 +52,8 @@ class ContextAwareGate(nn.Module):
                  use_loc: bool = True, detach_loc: bool = True,
                  combine_method: str = "gate", imputation_snr: float = 12.2,
                  soft_alpha_tau: float = 2.0, max_shift: int = 5,
-                 use_snr: bool = True, ext_emb_dim: int = 0):
+                 use_snr: bool = True, ext_emb_dim: int = 0,
+                 use_residual: bool = False, residual_fs: float = 17.0):
         super().__init__()
         assert combine_method in ("gate", "phase_align"), combine_method
         self.use_loc = use_loc
@@ -62,6 +63,10 @@ class ContextAwareGate(nn.Module):
         self.tau = soft_alpha_tau
         self.max_shift = max_shift
         self.use_snr = use_snr
+        # motion-residual 재가중: 레이더별 호흡대역 내 에너지비(0.1–0.6Hz/total)로 α 보정.
+        #   probe(데이터-레벨): residual cue 가 oracle-pick 을 chance(+0.03) 보다 약간 예측.
+        self.use_residual = use_residual
+        self.residual_fs = residual_fs
         self.ext_emb_dim = ext_emb_dim   # >0 면 외부 loc_emb 차원 (내부 self.loc_emb 미사용)
 
         snr_in = 2 if use_snr else 0
@@ -106,6 +111,19 @@ class ContextAwareGate(nn.Module):
         return alpha
 
     @staticmethod
+    def _inband_ratio(x: torch.Tensor, fs: float):
+        """호흡대역(0.1–0.6Hz) 에너지 / 전체 에너지 비 (B,). 높을수록 깨끗한 호흡.
+        미분 통과(α 재가중에 grad 흐름). 정렬·선택용 신뢰도 cue (probe residual)."""
+        xc = x - x.mean(-1, keepdim=True)
+        n = x.shape[-1]
+        X = torch.fft.rfft(xc, dim=-1)
+        p = (X.real ** 2 + X.imag ** 2)                              # (B, n//2+1)
+        f = torch.fft.rfftfreq(n, d=1.0 / fs).to(x.device)
+        band = (f >= 0.1) & (f <= 0.6)
+        tot = p[:, 1:].sum(-1) + 1e-6
+        return (p[:, band].sum(-1) / tot).clamp(1e-3, 1.0)           # (B,)
+
+    @staticmethod
     def _phase_align(resp_com: torch.Tensor, resp_tv: torch.Tensor, max_shift: int):
         """tv 를 com 기준으로 부호·정수 지연 정렬. roll(미분 X) 로 정렬, 부호 corr 로 결정.
         반환: 정렬된 tv (B, T_resp)."""
@@ -141,6 +159,12 @@ class ContextAwareGate(nn.Module):
                 loc_logits: torch.Tensor, resp_com: torch.Tensor,
                 resp_tv: torch.Tensor, loc_emb_ext: torch.Tensor = None) -> dict:
         alpha = self.compute_alpha(snr_com_t, snr_tv_t, loc_logits, loc_emb_ext)  # (B,)
+        # ── motion-residual 재가중: 호흡대역 에너지비가 큰(=깨끗한) 레이더로 α 이동 ──
+        if self.use_residual:
+            rc = self._inband_ratio(resp_com, self.residual_fs)      # (B,)
+            rv = self._inband_ratio(resp_tv, self.residual_fs)
+            num = alpha * rc
+            alpha = num / (num + (1 - alpha) * rv + 1e-6)            # 신뢰도-재정규화
         a = alpha.unsqueeze(-1)                                       # (B,1)
 
         if self.combine_method == "gate":

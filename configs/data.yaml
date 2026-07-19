@@ -11,7 +11,7 @@ paths:
   glob_pattern: "SyncData_sub*.mat"
 
 # ── 제외 피험자 (ARCHITECTURE §2-1) ─────────────────────────────────────────
-exclude_subjects: ["sub29", "sub46", "sub07"]   # sub29 손상(필드 결측). sub46: 사용자 제외(2026-06-05) held-out붕괴·최저SNR·rr극단. sub07: 사용자 제외(2026-06-11) — plot 확인 결과 데이터 사용불가(시간축 alias 버그는 로더 패치로 고쳤으나 원자료 자체 불량 판단). → 43명 사용.
+exclude_subjects: ["sub29", "sub46", "sub07", "sub40", "sub26"]   # sub29 손상(필드 결측). sub46: 사용자 제외(2026-06-05) held-out붕괴·최저SNR·rr극단. sub07: 사용자 제외(2026-06-11) 원자료 불량. sub40(orig#53 KKS)·sub26(orig#35 KYJ): 사용자 제외(2026-06-20) — 전처리 시 신호품질 불량. → 41명 사용. (단 기존 e4 체크포인트는 sub40/26 포함 학습됨 → 클린 결과는 재학습 필요.)
 
 # ── 샘플레이트 / 윈도잉 (ARCHITECTURE §1, EDA 확정) ──────────────────────────
 fs:

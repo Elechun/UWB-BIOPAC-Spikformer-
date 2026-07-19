@@ -67,6 +67,8 @@ class GateCfg:
     max_shift: int
     # v2: SNR 입력 토글(무효 판명 → 기본 False 권장 시 yaml 에서). True=v1 동작.
     use_snr: bool = True
+    # phase-fusion: motion-residual(호흡대역 에너지비)로 α 재가중 (probe 레버).
+    use_residual: bool = False
 
 
 @dataclass
@@ -106,6 +108,14 @@ class SpikeEncoderCfg:
     init_scale: float = 1.0   # 입력전류 affine scale 초기값(정규화 후 z≈±1 → ~1).
     init_shift: float = 1.0   # 입력전류 affine shift 초기값(>0 → 초기 발화 보장).
     normalize: bool = True    # per-sample z-score(시간축). raw-BPF 융합 1D 스케일 붕괴 방지.
+    # ── (A) sequential-LIF: 호흡 시계열(L*F 프레임)을 LIF '시간축'으로 흘려 막전위가
+    #    호흡을 따라 적분하게 함. snn_T-repeat(정적 rate code) 대신. dt=1/17s.
+    sequential: bool = False
+    seq_tau: float = 5.0          # 막전위 시상수(step). beta=1-1/τ. τ=5→beta=0.8, τ_m≈0.3s.
+    seq_threshold: float = 1.0    # 발화 임계(정규화 단위분산 입력 기준). breath-count 직결.
+    # ── (B) 학습형: τ(beta)·threshold 를 학습 파라미터로. seq_* 는 초기값.
+    learn_params: bool = False
+    seq_tau_min: float = 1.5      # 학습형 τ 하한(안정).
 
 
 @dataclass
@@ -124,6 +134,39 @@ class Head3Cfg:
     #   "ann"=호흡 경로에서 spike 인코딩 우회 + LIF→GELU 동등용량 ANN Head3.
     #   ann≈snn → SNN 무죄, ann≫snn → SNN 범인.
     neuron_type: str = "snn"
+
+
+@dataclass
+class DualRadarCfg:
+    """★ 직교(90°) 두 레이더 JOINT 결합 (2026-06-15, 사용자 요청 A+B).
+
+    기존 gate 는 resp = α·com+(1−α)·tv (볼록결합=소프트 선택) → 상보·직교 정보 손실.
+    대신 두 레이더를 **끝까지 멀티채널**로 Head3 에 투입해 학습형 비선형 결합:
+      채널 = [α-blended(위치게이트 유지), resp_com, resp_tv] (+ use_complex: |z|=√(com²+tv²), cross=com·tv).
+    z=com+i·tv 의 magnitude·교차항이 90° quadrature 관계를 명시 노출 → Head3 conv1(K→hidden) 가 학습.
+
+    enabled=False → 기존 1채널(gate 1D). temporal_concat 경로 전용.
+    """
+    enabled: bool = False
+    use_complex: bool = True   # True 면 |z|·cross 채널 추가(K=5), False 면 [blended,com,tv](K=3).
+
+
+@dataclass
+class MotionCondCfg:
+    """★ A-FuseNet식 motion-conditioned waveform reconstruction (2026-06-15).
+
+    배경: 호흡 rate 는 정보이론적 천장(reports/respiration_bounded_negative.md). 그러나 파형
+      |corr|~0.22–0.35 로 0이 아니어서, Yang et al. RS2021 A-FuseNet 처럼 **운동 정보로 조건화**해
+      파형 재구성을 개선할 여지를 검증. 단일/직교결합·위상은 이미 이득 0 — 이건 *학습형* 조건화.
+
+    구현: temporal_concat 경로에서 motion descriptor(=resp_bins range-centroid 변위 + snr 시퀀스
+      변동)를 MotionConditioner MLP 로 인코딩 → Head3 conv1/bn1 출력에 **FiLM**(scale·shift) 변조.
+      identity-init(마지막 Linear=0) → enabled 라도 init 시 baseline 과 동일(γ=β=0). 학습으로만 분기.
+
+    enabled=False → 기존 동작 보존(회귀 없음). temporal_concat 경로에서만 효과.
+    """
+    enabled: bool = False
+    hidden: int = 16          # MotionConditioner MLP hidden.
 
 
 @dataclass
@@ -200,6 +243,8 @@ class ModelConfig:
     adaptive_band: AdaptiveBandCfg = field(default_factory=AdaptiveBandCfg)
     spike_encoder: SpikeEncoderCfg = field(default_factory=SpikeEncoderCfg)
     temporal_concat: TemporalConcatCfg = field(default_factory=TemporalConcatCfg)
+    motion_cond: MotionCondCfg = field(default_factory=MotionCondCfg)
+    dual_radar: DualRadarCfg = field(default_factory=DualRadarCfg)
 
     def assert_consistent(self, snn_T: int, radar_frames: int, temporal_L: int,
                           n_bins: int) -> None:
@@ -240,4 +285,6 @@ def load_model_config(path: str = None) -> ModelConfig:
         adaptive_band=AdaptiveBandCfg(**raw.get("adaptive_band", {})),
         spike_encoder=SpikeEncoderCfg(**raw.get("spike_encoder", {})),
         temporal_concat=TemporalConcatCfg(**raw.get("temporal_concat", {})),
+        motion_cond=MotionCondCfg(**raw.get("motion_cond", {})),
+        dual_radar=DualRadarCfg(**raw.get("dual_radar", {})),
     )

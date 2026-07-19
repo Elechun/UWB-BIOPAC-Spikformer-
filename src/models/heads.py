@@ -64,7 +64,7 @@ class Head3(nn.Module):
     """
 
     def __init__(self, hidden: int = 16, snn_T: int = 4, backend: str = "torch", tau: float = 2.0,
-                 input_is_spike: bool = False, bpm_bias_init: float = 0.0):
+                 input_is_spike: bool = False, bpm_bias_init: float = 0.0, in_channels: int = 1):
         """
         input_is_spike : v2 면 입력 resp_1d 가 이미 SpikeEncoder1D 의 soft spike train.
           이 경우 1st LIF 인코딩 단계(conv1+lif1) 는 그대로 두되 입력이 spike 라 첫 LIF 는
@@ -72,11 +72,14 @@ class Head3(nn.Module):
         bpm_bias_init : pred_bpm 마지막 Linear bias 초기값.
           v2 처방(§3-2): rr_bio z-score 정규화 후 MSE → GT 평균≈0 이므로 bias_init=0
           (21.1 제거). 정규화 안 쓰는 v1 호환이면 21.1 로 줄 수 있음.
+        in_channels : ★ dual_radar(2026-06-15): 직교 두 레이더 멀티채널 입력 수(K). 1=기존 1D.
+          K>1 이면 [α-blended, com, tv, |z|, cross] 등을 conv1 이 동시에 받아 학습형 결합.
         """
         super().__init__()
         self.snn_T = snn_T
         self.input_is_spike = input_is_spike
-        self.conv1 = nn.Conv1d(1, hidden, kernel_size=5, padding=2, bias=False)
+        self.in_channels = in_channels
+        self.conv1 = nn.Conv1d(in_channels, hidden, kernel_size=5, padding=2, bias=False)
         self.bn1 = nn.BatchNorm1d(hidden)
         self.lif1 = MultiStepLIFNode(tau=tau, detach_reset=True, backend=backend)
 
@@ -92,16 +95,24 @@ class Head3(nn.Module):
         with torch.no_grad():
             self.bpm_head[-1].bias.fill_(bpm_bias_init)
 
-    def forward(self, resp_1d: torch.Tensor) -> dict:
-        # resp_1d: (B, T_resp)
-        B, T_resp = resp_1d.shape
+    def forward(self, resp_1d: torch.Tensor, cond_film=None) -> dict:
+        # resp_1d: (B, T_resp) 또는 (B, K, T_resp). cond_film: optional (gamma,beta) FiLM.
         # ★ FIX (AMP, 2026-06-03): 입력 resp_1d 는 매우 작은 호흡 신호(raw BPF·band 병합,
         #   std~0.002~0.02). fp16 에서 conv/BN 통계가 underflow→gate/head3.conv1 grad NaN
         #   (실측 v1·v2 AMP). 입력 conv/BN block 을 fp32 강제(autocast off)해 수치안정.
-        #   비용 작음(1ch·hidden16·T51). 결과 spike·BPM 동일 의미.
-        x = resp_1d.unsqueeze(1)                       # (B, 1, T_resp)
+        #   비용 작음(K·hidden16·T51). 결과 spike·BPM 동일 의미.
+        if resp_1d.dim() == 2:
+            B, T_resp = resp_1d.shape
+            x = resp_1d.unsqueeze(1)                   # (B, 1, T_resp)
+        else:
+            B, _, T_resp = resp_1d.shape               # (B, K, T_resp) dual_radar
+            x = resp_1d
         with torch.cuda.amp.autocast(enabled=False):
             x = self.bn1(self.conv1(x.float()))        # (B, hidden, T_resp) fp32
+        # ★ motion-conditioned FiLM (identity-init 면 γ=β=0 → 무변화). conv1 특징을 운동조건 변조.
+        if cond_film is not None:
+            gamma, beta = cond_film
+            x = x * (1.0 + gamma.float().unsqueeze(-1)) + beta.float().unsqueeze(-1)
         # snn_T repeat → (snn_T, B, hidden, T_resp)
         xr = x.unsqueeze(0).repeat(self.snn_T, 1, 1, 1)
         s1 = self.lif1(xr)                             # (snn_T, B, hidden, T_resp) spike
@@ -142,10 +153,11 @@ class Head3ANN(nn.Module):
     """
 
     def __init__(self, hidden: int = 16, snn_T: int = 4, backend: str = "torch", tau: float = 2.0,
-                 input_is_spike: bool = False, bpm_bias_init: float = 0.0):
+                 input_is_spike: bool = False, bpm_bias_init: float = 0.0, in_channels: int = 1):
         # snn_T/backend/tau/input_is_spike 는 시그니처 호환용(미사용) — 호출부 동일 유지.
         super().__init__()
-        self.conv1 = nn.Conv1d(1, hidden, kernel_size=5, padding=2, bias=False)
+        self.in_channels = in_channels
+        self.conv1 = nn.Conv1d(in_channels, hidden, kernel_size=5, padding=2, bias=False)
         self.bn1 = nn.BatchNorm1d(hidden)
         self.act1 = nn.GELU()                          # LIF1 대체(continuous)
 
@@ -159,13 +171,21 @@ class Head3ANN(nn.Module):
         with torch.no_grad():
             self.bpm_head[-1].bias.fill_(bpm_bias_init)
 
-    def forward(self, resp_1d: torch.Tensor) -> dict:
-        # resp_1d: (B, T_resp) — continuous(ANN 경로는 spike 인코딩 우회).
-        B, T_resp = resp_1d.shape
-        x = resp_1d.unsqueeze(1)                        # (B, 1, T_resp)
+    def forward(self, resp_1d: torch.Tensor, cond_film=None) -> dict:
+        # resp_1d: (B, T_resp) 또는 (B, K, T_resp). continuous(ANN 경로 spike 우회). cond_film: FiLM.
+        if resp_1d.dim() == 2:
+            B, T_resp = resp_1d.shape
+            x = resp_1d.unsqueeze(1)                    # (B, 1, T_resp)
+        else:
+            B, _, T_resp = resp_1d.shape
+            x = resp_1d                                 # (B, K, T_resp) dual_radar
         # SNN Head3 와 동일하게 입력 conv/BN 은 fp32 강제(작은 호흡 신호 underflow 방지, AMP 호환).
         with torch.cuda.amp.autocast(enabled=False):
             h = self.act1(self.bn1(self.conv1(x.float())))  # (B, hidden, T_resp) fp32
+        # ★ motion-conditioned FiLM (identity-init 면 γ=β=0 → 무변화).
+        if cond_film is not None:
+            gamma, beta = cond_film
+            h = h * (1.0 + gamma.float().unsqueeze(-1)) + beta.float().unsqueeze(-1)
 
         # BPM: hidden feature 시간평균 → (B, hidden) → scalar (SNN 의 s1.mean(0).mean(-1) 대응).
         bpm_feat = h.mean(-1)                           # (B, hidden)

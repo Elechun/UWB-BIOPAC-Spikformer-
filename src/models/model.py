@@ -67,6 +67,34 @@ from .temporal_transformer import TemporalTransformer
 from losses.resp import _resize_to, phase_invariant_corr_loss
 
 
+class MotionConditioner(nn.Module):
+    """★ A-FuseNet식 motion 조건화 (2026-06-15). motion descriptor → Head3 FiLM(γ,β).
+
+    identity-init: 마지막 Linear weight·bias=0 → 초기 γ=β=0 (baseline 과 동일). 학습으로만 분기.
+    """
+
+    def __init__(self, n_feats: int, hidden: int, head3_hidden: int):
+        super().__init__()
+        self.head3_hidden = head3_hidden
+        self.bn = nn.BatchNorm1d(n_feats)
+        self.mlp = nn.Sequential(
+            nn.Linear(n_feats, hidden), nn.GELU(),
+            nn.Linear(hidden, 2 * head3_hidden))
+        with torch.no_grad():
+            self.mlp[-1].weight.zero_()
+            self.mlp[-1].bias.zero_()
+
+    def forward(self, feats: torch.Tensor):
+        # feats: (B, n_feats). B<2 in train → BN unstable → identity(γ=β=0).
+        if feats.shape[0] < 2 and self.training:
+            z = feats.new_zeros(feats.shape[0], self.head3_hidden)
+            return z, z
+        with torch.cuda.amp.autocast(enabled=False):
+            h = self.bn(feats.float())
+            gb = self.mlp(h)                       # (B, 2*head3_hidden)
+        return gb.chunk(2, dim=-1)                 # gamma, beta (B, head3_hidden)
+
+
 class UWBSNNModel(nn.Module):
     def __init__(self, cfg: ModelConfig, reset_each_forward: bool = True):
         super().__init__()
@@ -158,7 +186,8 @@ class UWBSNNModel(nn.Module):
             hidden=cfg.gate.hidden, use_loc=cfg.gate.use_loc, detach_loc=cfg.gate.detach_loc,
             combine_method=cfg.gate.combine_method, imputation_snr=cfg.gate.imputation_snr,
             soft_alpha_tau=cfg.gate.soft_alpha_tau, max_shift=cfg.gate.max_shift,
-            use_snr=cfg.gate.use_snr, ext_emb_dim=gate_ext_dim)
+            use_snr=cfg.gate.use_snr, ext_emb_dim=gate_ext_dim,
+            use_residual=getattr(cfg.gate, "use_residual", False))
 
         # v2: 융합 1D → spike 인코더 (Head3 입력이 spike 가 되도록).
         if self.v2_spike:
@@ -167,16 +196,33 @@ class UWBSNNModel(nn.Module):
                 surrogate_alpha=cfg.spike_encoder.surrogate_alpha,
                 init_scale=cfg.spike_encoder.init_scale,
                 init_shift=cfg.spike_encoder.init_shift,
-                normalize=cfg.spike_encoder.normalize)
+                normalize=cfg.spike_encoder.normalize,
+                sequential=cfg.spike_encoder.sequential,
+                seq_tau=cfg.spike_encoder.seq_tau,
+                seq_threshold=cfg.spike_encoder.seq_threshold,
+                learn_params=cfg.spike_encoder.learn_params,
+                seq_tau_min=cfg.spike_encoder.seq_tau_min)
         else:
             self.spike_encoder = None
+
+        # ★ dual_radar(2026-06-15): 직교 두 레이더 멀티채널 결합. Head3 conv1 입력채널 K 결정.
+        #   K = [α-blended, com, tv] (+ use_complex: |z|, cross) = 3 또는 5. off=1(기존).
+        self.dual_radar_enabled = cfg.dual_radar.enabled
+        self.dual_use_complex = cfg.dual_radar.use_complex
+        if self.dual_radar_enabled:
+            assert self.temporal_concat, (
+                "dual_radar.enabled=True 는 temporal_concat 경로 전용(per-chunk 멀티채널 결합).")
+            self.head3_in_channels = 5 if self.dual_use_complex else 3
+        else:
+            self.head3_in_channels = 1
 
         # ★ E1: ann 면 동등용량 ANN Head3(LIF→GELU·spike→continuous), 그 외 SNN Head3.
         Head3Cls = Head3ANN if self.head3_is_ann else Head3
         self.head3 = Head3Cls(hidden=cfg.head3.hidden, snn_T=bb.snn_T,
                               backend=cfg.backend, tau=cfg.tau,
                               input_is_spike=self.v2_spike,
-                              bpm_bias_init=cfg.head3.bpm_bias_init)
+                              bpm_bias_init=cfg.head3.bpm_bias_init,
+                              in_channels=self.head3_in_channels)
         # FIX H4 / v2: Head3 호흡 입력원 (§6 ablation).
         #   v1: gate_blended|com_only|tv_only|mean. v2 추가: adaptive_band.
         self.resp_source = cfg.head3.resp_source
@@ -209,6 +255,42 @@ class UWBSNNModel(nn.Module):
                     nn.Linear(eh, cfg.temporal.max_L))
             else:
                 self.extent_mlp = None
+
+        # ── motion-conditioned waveform reconstruction (A-FuseNet식, 2026-06-15) ──
+        #   motion descriptor(resp_bins range-centroid 변위 + snr 시퀀스 변동, 12-d) →
+        #   Head3 conv1 출력 FiLM. identity-init 라 enabled 라도 init=baseline.
+        self.motion_cond_enabled = cfg.motion_cond.enabled
+        if self.motion_cond_enabled:
+            assert self.temporal_concat, (
+                "motion_cond.enabled=True 는 temporal_concat 경로 전용(per-chunk motion).")
+            self.motion_cond = MotionConditioner(
+                n_feats=12, hidden=cfg.motion_cond.hidden, head3_hidden=cfg.head3.hidden)
+        else:
+            self.motion_cond = None
+
+    @staticmethod
+    def _motion_features(rb_com, rb_tv, snr_com, snr_tv, seq_mask):
+        """motion descriptor (B,12): per-chunk [range-centroid 변위 com/tv, snr com/tv] 의
+        valid-chunk [mean, std, |Δ|] 집계. 운동→range 이동·snr 요동을 포착. grad 불필요."""
+        with torch.no_grad():
+            B, L, Fr, W = rb_com.shape
+            binidx = torch.arange(W, device=rb_com.device, dtype=torch.float32)
+
+            def cdisp(rb):
+                e = rb.float() ** 2 + 1e-8                     # (B,L,Fr,W)
+                cen = (e * binidx).sum(-1) / e.sum(-1)         # (B,L,Fr)
+                return cen.std(dim=2)                          # (B,L) range-centroid 변위
+
+            per = torch.stack([cdisp(rb_com), cdisp(rb_tv),
+                               snr_com.float(), snr_tv.float()], dim=-1)  # (B,L,4)
+            m = seq_mask.float().unsqueeze(-1)                 # (B,L,1)
+            cnt = m.sum(1).clamp_min(1.0)                      # (B,1)
+            mean = (per * m).sum(1) / cnt                      # (B,4)
+            std = (((per - mean.unsqueeze(1)) ** 2) * m).sum(1).div(cnt).clamp_min(0).sqrt()
+            d = (per[:, 1:] - per[:, :-1]).abs()               # (B,L-1,4)
+            dm = (seq_mask[:, 1:].float() * seq_mask[:, :-1].float()).unsqueeze(-1)
+            delta = (d * dm).sum(1) / dm.sum(1).clamp_min(1.0)  # (B,4)
+            return torch.cat([mean, std, delta], dim=-1)       # (B,12)
 
     def _encode_windows(self, input_spike: torch.Tensor) -> torch.Tensor:
         """
@@ -307,6 +389,8 @@ class UWBSNNModel(nn.Module):
             g = seq_mask.float()                              # (B,L) 가용=1, pad=0 (균등)
 
         per_chunk_1d = []                                     # 각 (B,F)
+        per_chunk_com = []                                    # dual_radar: per-chunk com 1D
+        per_chunk_tv = []                                     # dual_radar: per-chunk tv 1D
         oracle_picks = []  # analysis-only: per-chunk oracle radar pick (com=1,tv=0)
         oracle_corr_com = []  # analysis-only
         oracle_corr_tv = []  # analysis-only
@@ -353,6 +437,9 @@ class UWBSNNModel(nn.Module):
             # chunk extent 가중(균등이면 가용=1·pad=0) + pad chunk 0 보장.
             r1d = r1d * g[:, l:l + 1]                         # (B,F)
             per_chunk_1d.append(r1d)
+            if self.dual_radar_enabled:                       # 직교 두 레이더 원본 1D 보존(동일 가중)
+                per_chunk_com.append(r1d_com * g[:, l:l + 1])
+                per_chunk_tv.append(r1d_tv * g[:, l:l + 1])
             if l == L - 1:                                    # 현재-t 진단·게이트 노출
                 last_band_out = band_out
                 last_gate_out = gate_out
@@ -362,12 +449,35 @@ class UWBSNNModel(nn.Module):
         # frame-level 마스크 (pad chunk 의 F 프레임 전부 False).
         frame_mask_concat = seq_mask.unsqueeze(-1).expand(B, L, F).reshape(B, L * F)
 
-        # ★ E1: ann 면 spike 인코딩 우회(continuous 직통), snn 면 SpikeEncoder1D.
-        if self.head3_is_ann:
-            resp_spike_in = resp_1d_concat                   # (B, L*F) continuous (spike 미경유)
+        # ★ dual_radar: 직교 두 레이더를 멀티채널로 결합(붕괴 안 함) → Head3 conv1(K→hidden) 학습.
+        #   채널 = [α-blended, com, tv] (+ use_complex: |z|=√(com²+tv²), cross=com·tv = 90° quadrature).
+        if self.dual_radar_enabled:
+            com_cat = torch.cat(per_chunk_com, dim=-1)       # (B, L*F)
+            tv_cat = torch.cat(per_chunk_tv, dim=-1)
+            chans = [resp_1d_concat, com_cat, tv_cat]
+            if self.dual_use_complex:
+                mag = torch.sqrt(com_cat ** 2 + tv_cat ** 2 + 1e-8)   # |z|
+                cross = com_cat * tv_cat                              # 교차항(위상관계)
+                chans += [mag, cross]
+            multi = torch.stack(chans, dim=1)                # (B, K, L*F)
+            if self.head3_is_ann:
+                resp_spike_in = multi                        # (B,K,L*F) continuous
+            else:
+                Bc, Kc, Tc = multi.shape                     # 채널별 독립 spike 인코딩
+                resp_spike_in = self.spike_encoder(
+                    multi.reshape(Bc * Kc, Tc)).reshape(Bc, Kc, Tc)   # (B,K,L*F)
         else:
-            resp_spike_in = self.spike_encoder(resp_1d_concat)  # (B, L*F) soft spike
-        head3_out = self.head3(resp_spike_in)                # spike_train(B,L*F), pred_bpm(B,)
+            # ★ E1: ann 면 spike 인코딩 우회(continuous 직통), snn 면 SpikeEncoder1D.
+            if self.head3_is_ann:
+                resp_spike_in = resp_1d_concat               # (B, L*F) continuous (spike 미경유)
+            else:
+                resp_spike_in = self.spike_encoder(resp_1d_concat)  # (B, L*F) soft spike
+        # ★ motion-conditioned FiLM: motion descriptor → Head3 conv1 변조 (identity-init).
+        cond_film = None
+        if self.motion_cond is not None:
+            mfeat = self._motion_features(rb_seq_com, rb_seq_tv, snr_com, snr_tv, seq_mask)
+            cond_film = self.motion_cond(mfeat)
+        head3_out = self.head3(resp_spike_in, cond_film=cond_film)  # spike_train(B,L*F), pred_bpm
 
         out = {
             "resp_blended": resp_1d_concat,                   # (B,L*F)
